@@ -1,0 +1,278 @@
+include:
+  - project: devops/ci-templates
+    file: AML/pipeline-stages/branch-naming-policy.yaml
+    ref: main
+
+  - project: devops/ci-templates
+    file: AML/pipeline-stages/merge-path-validation.yaml
+    ref: main
+
+  - project: devops/ci-templates
+    file: AML/pipeline-stages/branch-sync-validation.yaml
+    ref: main
+
+  - project: devops/ci-templates
+    file: AML/pipeline-stages/maven-build.yaml
+    ref: main
+
+  - project: devops/ci-templates
+    file: AML/pipeline-stages/sonar-analysis.yaml
+    ref: main
+
+  - project: devops/ci-templates
+    file: AML/pipeline-stages/docker-build.yaml
+    ref: main
+
+  - project: devops/ci-templates
+    file: AML/pipeline-stages/trivy-scan.yaml
+    ref: main
+
+  - project: devops/ci-templates
+    file: AML/pipeline-stages/k8s-deploy.yaml
+    ref: main
+
+stages:
+  - validate
+  - build
+  - quality
+  - package
+  - security
+  - available_versions
+  - deploy
+
+variables:
+  SONAR_PROJECT_KEY: "aml-common-service-${CI_COMMIT_REF_SLUG}"
+  IMAGE_VERSION: ""
+  IMAGE_TAG: ""
+  DEPLOY_ENV: ""
+  ACTION: ""
+
+######################
+# VALIDATION
+######################
+
+branch_naming_policy_check:
+  extends: .branch_naming_policy_job
+
+merge_path_validation_check:
+  extends: .merge_path_validation_job
+
+branch_sync_validation_check:
+  extends: .branch_sync_validation_job
+
+######################
+# BUILD ONLY FOR DEV
+######################
+
+maven_build_dev:
+  extends: .maven_build_job
+
+  tags:
+    - aml-dev
+
+  rules:
+    - if: '$CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "DEV"'
+
+######################
+# SONAR ONLY DEV
+######################
+
+sonar_analysis:
+  extends: .sonar_analysis_job
+
+  rules:
+    - if: '$CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "DEV"'
+
+  needs:
+    - job: maven_build_dev
+      artifacts: true
+
+########################
+# BUILD IMAGE ONLY DEV
+########################
+
+docker_build:
+  extends: .docker_build_job
+
+  tags:
+    - aml
+
+  needs:
+    - maven_build_dev
+
+  rules:
+    - if: '$CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "DEV"'
+      when: manual
+
+######################
+# TRIVY ONLY DEV
+######################
+
+trivy_scan:
+  extends: .trivy_scan_job
+
+  needs:
+    - job: docker_build
+      artifacts: true
+
+  rules:
+    - if: '$CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "DEV"'
+
+    - when: never
+
+#################################################
+# List Available Images in Nexus/Docker Registry 
+#################################################
+show_available_versions:
+  stage: available_versions
+
+  tags:
+    - aml
+
+  rules:
+
+    # On-demand image listing
+    - if: '$ACTION == "LIST_IMAGES"'
+
+  script:
+    - |
+      echo "======================================================="
+      echo "Available Container Images for ${CI_PROJECT_NAME}"
+      echo "======================================================="
+      echo
+
+      curl -s -u ${AML_DOCKER_USERNAME}:${AML_DOCKER_PASSWORD} http://10.2.18.151:8082/v2/aml/${CI_PROJECT_NAME}/tags/list | jq -r '.tags[]' | sort
+
+      echo
+      echo "======================================================="
+      echo "Deployment Instructions"
+      echo "======================================================="
+      echo "1. Copy the required image tag from the above list."
+      echo
+      echo "2. Trigger deployment pipeline using:"
+      echo "   DEPLOY_ENV = DEV | SIT | UAT | PROD"
+      echo
+      echo "3. Provide:"
+      echo "   IMAGE_TAG = <tag_from_above>"
+      echo
+      echo "Example:"
+      echo "   DEPLOY_ENV=SIT"
+      echo "   IMAGE_TAG=USER21465_Versioned_pipelines-v1.0.2"
+      echo
+      echo "Only images listed above are supported for deployment."
+      echo "======================================================="
+
+######################
+# DEV DEPLOY
+######################
+
+k8s_deploy_dev:
+  extends: .k8s_deploy_job
+
+  tags:
+    - aml-dev
+
+  variables:
+    K8S_PATH: "dev"
+    K8S_NAMESPACE: "aml-dev"
+
+  needs:
+    - docker_build
+    - trivy_scan
+
+  dependencies:
+    - docker_build
+
+  rules:
+    # Do not Trigger for ACTION input
+    - if: '$ACTION == "LIST_IMAGES"'
+      when: never
+
+    # MR deployment
+    - if: '$CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "DEV"'
+      when: manual
+
+    # Run pipeline deployment
+    - if: '$DEPLOY_ENV == "DEV"'
+      when: manual
+
+######################
+# SIT DEPLOY
+######################
+
+k8s_deploy_sit:
+  extends: .k8s_deploy_job
+
+  tags:
+    - aml-sit
+
+  variables:
+    K8S_PATH: "sit"
+    K8S_NAMESPACE: "aml-sit"
+
+  rules:
+    # Do not Trigger for ACTION input
+    - if: '$ACTION == "LIST_IMAGES"'
+      when: never
+
+    # MR deployment
+    - if: '$CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "SIT"'
+      when: manual
+
+    # Run pipeline deployment
+    - if: '$DEPLOY_ENV == "SIT"'
+      when: manual
+
+######################
+# UAT DEPLOY
+######################
+
+k8s_deploy_uat:
+  extends: .k8s_deploy_job
+
+  tags:
+    - aml-uat
+
+  variables:
+    K8S_PATH: "uat"
+    K8S_NAMESPACE: "aml-uat"
+
+  rules:
+    # Do not Trigger for ACTION input
+    - if: '$ACTION == "LIST_IMAGES"'
+      when: never
+
+    # MR deployment
+    - if: '$CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "UAT"'
+      when: manual
+
+    # Run pipeline deployment
+    - if: '$DEPLOY_ENV == "UAT"'
+      when: manual
+
+######################
+# PROD DEPLOY
+######################
+
+k8s_deploy_prod:
+  extends: .k8s_deploy_job
+
+  tags:
+    - aml-prod
+
+  variables:
+    K8S_PATH: "prod"
+    K8S_NAMESPACE: "aml-prod"
+
+  rules:
+    # Do not Trigger for ACTION input
+    - if: '$ACTION == "LIST_IMAGES"'
+      when: never
+
+    # MR deployment
+    - if: '$CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "main"'
+      when: manual
+
+    # Run pipeline deployment
+    - if: '$DEPLOY_ENV == "PROD"'
+      when: manual
